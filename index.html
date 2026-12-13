@@ -208,10 +208,23 @@
     STUDENT_ROSTER.forEach(st => {
       ACCOUNTS[st.username] = {
         username: st.username,
+        dbUsername: st.username,
         password: st.username + '123',
         role: 'siswa',
         fullName: st.fullName,
         label: 'Siswa Kelas V'
+      };
+
+      // Akun Orang Tua khusus per anak (contoh: username "ortu adeeva", sandi "ortu123")
+      ACCOUNTS['ortu ' + st.username] = {
+        username: 'ortu ' + st.username,
+        dbUsername: 'ortu_' + st.username,
+        password: 'ortu123',
+        role: 'orangtua',
+        childUsername: st.username,
+        childFullName: st.fullName,
+        fullName: 'Orang Tua ' + st.fullName,
+        label: 'Orang Tua'
       };
     });
 
@@ -824,13 +837,17 @@
         }
       } catch (e) {
         cloudState.status = 'offline';
-        cloudState.statusMessage = 'SDK Supabase gagal dimuat (Mode Lokal)';
+        cloudState.statusMessage = 'Gagal inisialisasi Supabase';
       }
       return null;
     }
 
-    function getAuthEmailForUser(username) {
-      return `${String(username || '').toLowerCase()}@iqro-ai.sch.id`;
+    function getAuthEmailForUser(accOrUsername) {
+      const raw = typeof accOrUsername === 'object' && accOrUsername
+        ? (accOrUsername.dbUsername || accOrUsername.username)
+        : accOrUsername;
+      const slug = String(raw || '').toLowerCase().trim().replace(/\s+/g, '_');
+      return `${slug}@iqro-ai.sch.id`;
     }
 
     function getAuthPasswordForUser(rawPassword) {
@@ -842,7 +859,8 @@
       const sb = initSupabaseClient();
       if (!sb || !acc) return { ok: false, reason: 'no_sdk' };
 
-      const email = getAuthEmailForUser(acc.username);
+      const dbUsername = (acc.dbUsername || acc.username || '').toLowerCase().trim().replace(/\s+/g, '_');
+      const email = getAuthEmailForUser(dbUsername);
       const password = getAuthPasswordForUser(acc.password);
 
       try {
@@ -864,7 +882,7 @@
           password,
           options: {
             data: {
-              username: acc.username,
+              username: dbUsername,
               full_name: acc.fullName,
               role: acc.role
             }
@@ -1256,12 +1274,15 @@
       const studentId = cloudState.profileMap[student.username];
       if (!studentId) return;
       const pm = student.parentMission;
+      const curDbUser = uiState.currentUser
+        ? (uiState.currentUser.dbUsername || uiState.currentUser.username)
+        : null;
       try {
         await cloudState.client.from('parent_missions').upsert({
           lesson_id: cloudState.lessonId,
           student_id: studentId,
           parent_id: uiState.currentUser && uiState.currentUser.role === 'orangtua'
-            ? (cloudState.profileMap[uiState.currentUser.username] || null)
+            ? (cloudState.profileMap[curDbUser] || null)
             : null,
           ai_summary: pm.aiSummary,
           mission_text: pm.missionText,
@@ -1366,8 +1387,11 @@
 
       // Catat telemetri non-blocking ke Supabase jika sudah terhubung (hindari rekursi)
       if (cloudState.status === 'connected' && cloudState.client && !String(endpoint).startsWith('Supabase')) {
+        const curDbUser = uiState.currentUser
+          ? (uiState.currentUser.dbUsername || uiState.currentUser.username)
+          : null;
         cloudState.client.from('api_telemetry_logs').insert({
-          profile_id: uiState.currentUser ? (cloudState.profileMap[uiState.currentUser.username] || null) : null,
+          profile_id: curDbUser ? (cloudState.profileMap[curDbUser] || null) : null,
           endpoint_label: endpoint,
           status: status === 'LIVE' ? 'LIVE' : 'FALLBACK',
           latency_ms: Math.max(0, Number(latencyMs || 0)),
@@ -1375,6 +1399,46 @@
           note: String(note || '')
         }).then(() => {}).catch(() => {});
       }
+    }
+
+    // Helper panggil Gemini API dengan Exponential Backoff (1s -> 2s -> 4s) & fallback aman
+    async function callGeminiAPI(model, payload, endpointLabel = 'Gemini API') {
+      const apiKey = getGeminiApiKey();
+      const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+      const delays = [1000, 2000, 4000];
+      const t0 = performance.now();
+
+      for (let attempt = 0; attempt <= delays.length; attempt++) {
+        try {
+          const res = await fetch(apiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+
+          if (res.ok) {
+            const json = await res.json();
+            logApiCall(endpointLabel, 'LIVE', Math.round(performance.now() - t0), attempt, model);
+            return json;
+          }
+
+          if ((res.status === 429 || res.status >= 500) && attempt < delays.length) {
+            await new Promise(r => setTimeout(r, delays[attempt]));
+            continue;
+          }
+
+          logApiCall(endpointLabel, 'FALLBACK', Math.round(performance.now() - t0), attempt, `HTTP ${res.status}`);
+          return null;
+        } catch (err) {
+          if (attempt < delays.length) {
+            await new Promise(r => setTimeout(r, delays[attempt]));
+            continue;
+          }
+          logApiCall(endpointLabel, 'FALLBACK', Math.round(performance.now() - t0), attempt, 'Offline/Fallback');
+          return null;
+        }
+      }
+      return null;
     }
 
     function base64ToArrayBuffer(base64) {
@@ -1427,9 +1491,17 @@
         document.execCommand('copy');
         showToast('Berhasil disalin ke clipboard!', 'success');
       } catch (e) {
-        showToast('Gagal menyalin teks.', 'error');
+        showToast('Gagal menyalin otomatis. Silakan salin manual.', 'warning');
+      } finally {
+        document.body.removeChild(ta);
       }
-      ta.remove();
+    }
+
+    function getParentTargetStudentUsername() {
+      if (uiState.currentUser && uiState.currentUser.role === 'orangtua' && uiState.currentUser.childUsername) {
+        return uiState.currentUser.childUsername;
+      }
+      return uiState.selectedParentStudent || 'rio';
     }
 
     function getActiveStudentRecord() {
@@ -1440,7 +1512,7 @@
         }
         return appState.students[key];
       }
-      const key = uiState.selectedParentStudent || 'rio';
+      const key = getParentTargetStudentUsername();
       return appState.students[key] || appState.students['siswa'];
     }
 
@@ -1564,7 +1636,10 @@
     // =========================================================================
     function handleLoginSubmit(e) {
       e.preventDefault();
-      const userRaw = ((document.getElementById('login-username') || {}).value || '').trim().toLowerCase();
+      const userRaw = ((document.getElementById('login-username') || {}).value || '')
+        .trim()
+        .toLowerCase()
+        .replace(/\s+/g, ' ');
       const passRaw = ((document.getElementById('login-password') || {}).value || '').trim();
 
       if (userRaw === 'muhammad') {
@@ -1573,7 +1648,19 @@
         return;
       }
 
-      const acc = ACCOUNTS[userRaw];
+      if (userRaw === 'ortu muhammad' || userRaw === 'ortu_muhammad') {
+        uiState.loginError = 'Ada 5 siswa bernama depan Muhammad. Gunakan: ortu arkham, ortu bassam, ortu galang, ortu gibran, atau ortu wildan (sandi: ortu123).';
+        renderApp();
+        return;
+      }
+
+      // Dukung format "ortu adeeva", "ortu_adeeva", maupun "ortu.adeeva"
+      let lookupKey = userRaw;
+      if (!ACCOUNTS[lookupKey] && /^ortu[_.]([a-z]+)$/.test(lookupKey)) {
+        lookupKey = lookupKey.replace(/^ortu[_.]/, 'ortu ');
+      }
+
+      const acc = ACCOUNTS[lookupKey];
       if (!acc || acc.password !== passRaw) {
         uiState.loginError = 'Username atau kata sandi tidak cocok. Periksa kembali penulisanmu.';
         renderApp();
@@ -1584,6 +1671,10 @@
       uiState.currentUser = acc;
       uiState.studentTab = 'materi';
       uiState.teacherTab = 'generator';
+      if (acc.role === 'orangtua' && acc.childUsername) {
+        // Kunci akses portal orang tua hanya untuk anak yang terhubung
+        uiState.selectedParentStudent = acc.childUsername;
+      }
       uiState.labMode = appState.lesson.meta.labTemplate || 'cahaya_optik';
       renderApp();
       showToast(`Selamat datang, ${acc.fullName}!`, 'success');
@@ -1748,15 +1839,6 @@
       uiState.selectedMatchLeft = null;
       saveAppState();
       pushProgressToSupabase(s);
-      renderApp();
-    }
-
-    function resetMatchingGame() {
-      const s = getActiveStudentRecord();
-      s.matchingSolvedIds = [];
-      s.matchingScore = 0;
-      uiState.selectedMatchLeft = null;
-      saveAppState();
       renderApp();
     }
 
@@ -2835,7 +2917,8 @@ Kembalikan HANYA JSON valid dengan struktur:
     }
 
     async function refreshParentMissionWithAI() {
-      const st = appState.students[uiState.selectedParentStudent] || appState.students['rio'];
+      const targetUser = getParentTargetStudentUsername();
+      const st = appState.students[targetUser] || appState.students['rio'];
       uiState.isParentAiLoading = true;
       renderApp();
 
@@ -2869,7 +2952,8 @@ Kembalikan JSON: {"aiSummary":"...","missionText":"..."}`;
     }
 
     function toggleParentMissionDone() {
-      const st = appState.students[uiState.selectedParentStudent] || appState.students['rio'];
+      const targetUser = getParentTargetStudentUsername();
+      const st = appState.students[targetUser] || appState.students['rio'];
       const noteEl = document.getElementById('parent-collab-note');
       st.parentMission.parentNote = noteEl ? noteEl.value.trim() : st.parentMission.parentNote;
       st.parentMission.isDone = !st.parentMission.isDone;
@@ -4089,10 +4173,20 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
     }
 
     function renderParentPortal() {
-      const st = appState.students[uiState.selectedParentStudent] || appState.students['rio'];
+      const targetUser = getParentTargetStudentUsername();
+      const st = appState.students[targetUser] || appState.students['rio'];
+      const isLockedToChild = !!(uiState.currentUser && uiState.currentUser.childUsername);
       const pts = st.weeklyXp || [20, 35, 30, 45, 35, 55, 50];
       const maxVal = Math.max(60, ...pts);
       const polyPoints = pts.map((v, i) => `${20 + i * 48},${110 - Math.round((v / maxVal) * 85)}`).join(' ');
+      const totalSyntax = (appState.lesson.administrasi_guru.langkah_pembelajaran.inti || []).length;
+      const doneSyntax = Object.values(st.syntaxDone || {}).filter(Boolean).length;
+      const sub = st.submission || {};
+      const finalScoreLabel = sub.status === 'disetujui_guru'
+        ? `Nilai Final: ${sub.teacherFinalScore}`
+        : sub.status === 'draft_ai'
+          ? `Draft AI: ${sub.aiSuggestedScore} (Menunggu Guru)`
+          : 'Belum Dikirim';
 
       return `
         ${renderHeader()}
@@ -4100,15 +4194,26 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
           <div class="card-soft rounded-3xl p-5 flex flex-wrap items-center justify-between gap-3">
             <div>
               <p class="text-xs font-extrabold text-[#6344F5] uppercase">PORTAL ORANG TUA</p>
-              <h2 class="text-lg sm:text-xl font-black text-slate-900">Progres Belajar & Misi Kolaborasi</h2>
+              <h2 class="text-lg sm:text-xl font-black text-slate-900">Progres Belajar: ${escapeHtml(st.fullName)}</h2>
+              <p class="text-xs text-slate-500 mt-0.5">${escapeHtml(appState.lesson.meta.topik)} • Kelas ${appState.lesson.meta.kelas} SD</p>
             </div>
-            <select onchange="uiState.selectedParentStudent=this.value; renderApp();" class="px-3.5 py-2.5 rounded-2xl border border-slate-200 bg-slate-50 text-xs font-extrabold text-slate-800">
-              ${STUDENT_ROSTER.map(r => `<option value="${r.username}" ${uiState.selectedParentStudent === r.username ? 'selected' : ''}>${escapeHtml(r.fullName)}</option>`).join('')}
-            </select>
+            ${isLockedToChild ? `
+              <div class="px-3.5 py-2 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center gap-2">
+                <i data-lucide="shield-check" class="w-4 h-4 text-emerald-600"></i>
+                <div class="text-left">
+                  <p class="text-[10px] font-extrabold text-emerald-700 uppercase">Akses Terisolasi</p>
+                  <p class="text-xs font-black text-slate-900">${escapeHtml(st.fullName)}</p>
+                </div>
+              </div>
+            ` : `
+              <select onchange="uiState.selectedParentStudent=this.value; renderApp();" class="px-3.5 py-2.5 rounded-2xl border border-slate-200 bg-slate-50 text-xs font-extrabold text-slate-800">
+                ${STUDENT_ROSTER.map(r => `<option value="${r.username}" ${targetUser === r.username ? 'selected' : ''}>${escapeHtml(r.fullName)}</option>`).join('')}
+              </select>
+            `}
           </div>
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
-            <!-- Grafik Kurva XP Mingguan -->
+            <!-- Grafik Kurva XP Mingguan Anak -->
             <div class="card-soft rounded-3xl p-5 space-y-3">
               <div class="flex items-center justify-between">
                 <div>
@@ -4124,10 +4229,11 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
                   <text x="${20 + i * 48}" y="126" text-anchor="middle" fill="#94A3B8" font-size="9" font-weight="bold">${['Sen','Sel','Rab','Kam','Jum','Sab','Min'][i]}</text>
                 `).join('')}
               </svg>
-              <div class="grid grid-cols-3 gap-2 text-center">
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
                 <div class="p-2.5 rounded-2xl bg-slate-50"><p class="text-[10px] font-bold text-slate-500">Matching</p><p class="text-sm font-black text-slate-900">${st.matchingScore}%</p></div>
                 <div class="p-2.5 rounded-2xl bg-slate-50"><p class="text-[10px] font-bold text-slate-500">Quiz</p><p class="text-sm font-black text-slate-900">${st.quizScore}%</p></div>
-                <div class="p-2.5 rounded-2xl bg-slate-50"><p class="text-[10px] font-bold text-slate-500">Lab Digital</p><p class="text-sm font-black text-slate-900">${st.labLogs.length} Catatan</p></div>
+                <div class="p-2.5 rounded-2xl bg-slate-50"><p class="text-[10px] font-bold text-slate-500">Sintaks</p><p class="text-sm font-black text-slate-900">${doneSyntax}/${totalSyntax}</p></div>
+                <div class="p-2.5 rounded-2xl bg-slate-50"><p class="text-[10px] font-bold text-slate-500">Lab Digital</p><p class="text-sm font-black text-slate-900">${st.labLogs.length}</p></div>
               </div>
             </div>
 
@@ -4149,6 +4255,38 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
               </button>
             </div>
           </div>
+
+          <!-- Ringkasan Tugas, Jurnal Lab, & Refleksi Anak -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <div class="card-soft rounded-3xl p-5 space-y-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <h4 class="text-sm font-black text-slate-900">📝 Status Tugas & Nilai</h4>
+                <span class="px-2.5 py-1 rounded-full text-[10px] font-extrabold ${sub.status === 'disetujui_guru' ? 'bg-emerald-100 text-emerald-700' : sub.status === 'draft_ai' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600'}">
+                  ${escapeHtml(finalScoreLabel)}
+                </span>
+              </div>
+              ${sub.aiFeedback ? `
+                <p class="text-xs font-bold text-emerald-800">🌟 ${escapeHtml(sub.aiFeedback.pujian || '')}</p>
+                <p class="text-xs text-slate-600">📌 ${escapeHtml(sub.aiFeedback.saran_perbaikan || '')}</p>
+              ` : `<p class="text-xs text-slate-500">Anak belum mengirimkan tugas uraian/foto pada materi ini.</p>`}
+            </div>
+
+            <div class="card-soft rounded-3xl p-5 space-y-2.5">
+              <h4 class="text-sm font-black text-slate-900">🔬 Catatan Lab Digital Terbaru</h4>
+              ${st.labLogs.length === 0
+                ? `<p class="text-xs text-slate-500">Belum ada pengamatan Lab Digital yang dicatat.</p>`
+                : `<div class="space-y-1.5">${st.labLogs.slice(0, 3).map(l => `<p class="text-xs text-indigo-900 bg-indigo-50/60 px-3 py-2 rounded-xl">${escapeHtml(l)}</p>`).join('')}</div>`
+              }
+            </div>
+          </div>
+
+          ${(st.reflectionAnswers && (st.reflectionAnswers[0] || st.reflectionAnswers[1])) ? `
+            <div class="card-soft rounded-3xl p-5 space-y-2">
+              <p class="text-xs font-extrabold text-[#6344F5] uppercase">🪞 Refleksi Belajar Anak</p>
+              ${st.reflectionAnswers[0] ? `<p class="text-xs sm:text-sm text-slate-700">• ${escapeHtml(st.reflectionAnswers[0])}</p>` : ''}
+              ${st.reflectionAnswers[1] ? `<p class="text-xs sm:text-sm text-slate-700">• ${escapeHtml(st.reflectionAnswers[1])}</p>` : ''}
+            </div>
+          ` : ''}
 
           ${st.quranReflection ? `
             <div class="card-soft rounded-3xl p-5 border-l-4 border-emerald-500">
