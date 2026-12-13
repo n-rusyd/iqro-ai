@@ -5,16 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Iqro-AI — Ekosistem Pembelajaran SD Berbasis AI</title>
 
-  <!-- Google Fonts: Inter & Amiri (Teks Arab Al-Qur'an) -->
+  <!-- Google Fonts: Inter, Scheherazade New & Amiri (Teks Arab Al-Qur'an) -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Amiri:wght@400;700&family=Inter:wght@400;500;600;700;800;900&family=Scheherazade+New:wght@400;700&display=swap" rel="stylesheet" />
 
   <!-- Tailwind CSS CDN -->
   <script src="https://cdn.tailwindcss.com"></script>
 
   <!-- Lucide Icons CDN -->
   <script src="https://unpkg.com/lucide@latest"></script>
+
+  <!-- Supabase JS Client v2 CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
   <style>
     :root {
@@ -34,8 +37,14 @@
     }
 
     .font-arab {
-      font-family: 'Amiri', 'Traditional Arabic', serif;
+      font-family: 'Scheherazade New', 'Amiri', 'Traditional Arabic', serif;
       direction: rtl;
+      unicode-bidi: isolate;
+      line-height: 2.85 !important;
+      word-spacing: 0.24em;
+      letter-spacing: 0 !important;
+      text-rendering: optimizeLegibility;
+      font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
     }
 
     .gradient-hero {
@@ -135,10 +144,15 @@
 
   <script>
     // =========================================================================
-    // 1. KONFIGURASI STORAGE, MODEL API, & DAFTAR 32 SISWA + 4 PERAN INTI
+    // 1. KONFIGURASI STORAGE, SUPABASE CLOUD, MODEL API, & 32 SISWA
     // =========================================================================
     const STORAGE_KEY = 'iqro_ai_ecosystem_v5_cahaya_bobo';
     const API_KEY_STORAGE = 'iqro_ai_gemini_api_key';
+
+    // Konfigurasi Supabase Produksi (Iqro-AI)
+    const SUPABASE_URL = 'https://bcfhwtxptkrcjvnivvxn.supabase.co';
+    const SUPABASE_REST_URL = 'https://bcfhwtxptkrcjvnivvxn.supabase.co/rest/v1/';
+    const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_JPgBXRhOdw9qLRplM17rkg_bl_yy0zS';
 
     const GEMINI_TEXT_MODEL = 'gemini-3-flash-preview';
     const GEMINI_IMG_LITE_MODEL = 'gemini-3.1-flash-lite-image';
@@ -784,6 +798,500 @@
     let labResizeObserver = null;
 
     // =========================================================================
+    // 5B. LAPISAN KONEKSI & SINKRONISASI SUPABASE CLOUD (AUTH + DB + STORAGE)
+    // =========================================================================
+    const cloudState = {
+      client: null,
+      status: 'idle', // idle | syncing | connected | auth_pending | offline
+      statusMessage: 'Siap terhubung ke Supabase',
+      lessonId: null,
+      classId: null,
+      profileMap: {}, // username -> UUID public.profiles
+      lastSyncAt: null
+    };
+
+    function initSupabaseClient() {
+      if (cloudState.client) return cloudState.client;
+      try {
+        if (window.supabase && typeof window.supabase.createClient === 'function') {
+          cloudState.client = window.supabase.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
+            auth: {
+              persistSession: true,
+              autoRefreshToken: true
+            }
+          });
+          return cloudState.client;
+        }
+      } catch (e) {
+        cloudState.status = 'offline';
+        cloudState.statusMessage = 'SDK Supabase gagal dimuat (Mode Lokal)';
+      }
+      return null;
+    }
+
+    function getAuthEmailForUser(username) {
+      return `${String(username || '').toLowerCase()}@iqro-ai.sch.id`;
+    }
+
+    function getAuthPasswordForUser(rawPassword) {
+      // Prefix agar semua sandi (termasuk ks1/guru1/ortu1) memenuhi min. 6 karakter Supabase Auth
+      return `IqroAI#${String(rawPassword || '')}`;
+    }
+
+    async function ensureSupabaseAuth(acc) {
+      const sb = initSupabaseClient();
+      if (!sb || !acc) return { ok: false, reason: 'no_sdk' };
+
+      const email = getAuthEmailForUser(acc.username);
+      const password = getAuthPasswordForUser(acc.password);
+
+      try {
+        // Cek apakah sesi saat ini sudah cocok dengan akun yang login
+        const { data: sessData } = await sb.auth.getSession();
+        if (sessData && sessData.session && sessData.session.user && sessData.session.user.email === email) {
+          return { ok: true, session: sessData.session };
+        }
+
+        // Coba masuk dengan akun Supabase Auth
+        const signInRes = await sb.auth.signInWithPassword({ email, password });
+        if (!signInRes.error && signInRes.data && signInRes.data.session) {
+          return { ok: true, session: signInRes.data.session };
+        }
+
+        // Jika akun belum terdaftar di auth.users, daftarkan otomatis (trigger on_auth_user_created akan menautkan ke public.profiles)
+        const signUpRes = await sb.auth.signUp({
+          email,
+          password,
+          options: {
+            data: {
+              username: acc.username,
+              full_name: acc.fullName,
+              role: acc.role
+            }
+          }
+        });
+
+        if (!signUpRes.error && signUpRes.data && signUpRes.data.session) {
+          return { ok: true, session: signUpRes.data.session };
+        }
+
+        if (!signUpRes.error && signUpRes.data && signUpRes.data.user && !signUpRes.data.session) {
+          return { ok: false, reason: 'confirm_email_on' };
+        }
+
+        return { ok: false, reason: (signUpRes.error && signUpRes.error.message) || 'auth_failed' };
+      } catch (err) {
+        return { ok: false, reason: err && err.message ? err.message : 'network_error' };
+      }
+    }
+
+    async function syncFromSupabase(silent = true) {
+      const sb = initSupabaseClient();
+      if (!sb || !uiState.currentUser) return false;
+
+      cloudState.status = 'syncing';
+      cloudState.statusMessage = 'Menyinkronkan data dari Supabase...';
+      if (!silent) renderApp();
+
+      const t0 = performance.now();
+      const authRes = await ensureSupabaseAuth(uiState.currentUser);
+      if (!authRes.ok) {
+        if (authRes.reason === 'confirm_email_on') {
+          cloudState.status = 'auth_pending';
+          cloudState.statusMessage = 'Matikan Confirm Email di Supabase Auth';
+          logApiCall('Supabase Auth', 'FALLBACK', Math.round(performance.now() - t0), 0, 'Confirm email masih aktif');
+          if (!silent) showToast('Supabase terhubung! Matikan "Confirm email" di Auth → Email agar sinkronisasi otomatis aktif.', 'warning');
+        } else {
+          cloudState.status = 'offline';
+          cloudState.statusMessage = 'Mode Lokal (Cache)';
+          logApiCall('Supabase Sync', 'FALLBACK', Math.round(performance.now() - t0), 0, String(authRes.reason || 'Offline'));
+          if (!silent) showToast('Menggunakan cache lokal (periksa skema SQL & Auth Supabase).', 'info');
+        }
+        renderApp();
+        return false;
+      }
+
+      try {
+        // 1. Ambil profil yang terlihat oleh peran aktif (sesuai RLS)
+        const { data: profilesData, error: profErr } = await sb
+          .from('profiles')
+          .select('id, username, full_name, role, class_id');
+
+        if (profErr) throw profErr;
+
+        if (Array.isArray(profilesData)) {
+          profilesData.forEach(p => {
+            cloudState.profileMap[p.username] = p.id;
+            if (p.class_id && !cloudState.classId) cloudState.classId = p.class_id;
+          });
+        }
+
+        // 2. Ambil Master Lesson terbaru yang dipublikasikan
+        const { data: lessonsData, error: lesErr } = await sb
+          .from('lessons')
+          .select('*')
+          .eq('is_published', true)
+          .order('updated_at', { ascending: false })
+          .limit(1);
+
+        if (lesErr) throw lesErr;
+
+        if (lessonsData && lessonsData.length > 0) {
+          const row = lessonsData[0];
+          cloudState.lessonId = row.id;
+          if (row.class_id) cloudState.classId = row.class_id;
+
+          if (row.master_json && typeof row.master_json === 'object') {
+            appState.lesson.meta = {
+              fase: row.fase || appState.lesson.meta.fase,
+              kelas: row.grade_level || appState.lesson.meta.kelas,
+              mapel: row.mapel || appState.lesson.meta.mapel,
+              topik: row.topic || appState.lesson.meta.topik,
+              model: row.model_pembelajaran || appState.lesson.meta.model,
+              labTemplate: row.lab_template || appState.lesson.meta.labTemplate
+            };
+            if (row.visual_url) appState.lesson.visualUrl = row.visual_url;
+            if (row.visual_caption) appState.lesson.visualCaption = row.visual_caption;
+            if (Array.isArray(row.quran_refs) && row.quran_refs.length) appState.lesson.quranRefs = row.quran_refs;
+
+            if (row.master_json.administrasi_guru && Array.isArray(row.master_json.administrasi_guru.tujuan_pembelajaran)) {
+              appState.lesson.administrasi_guru.tujuan_pembelajaran = row.master_json.administrasi_guru.tujuan_pembelajaran;
+            }
+            appState.lesson.administrasi_guru.langkah_pembelajaran.inti =
+              MODEL_SYNTAX_TEMPLATES[appState.lesson.meta.model] || MODEL_SYNTAX_TEMPLATES['Discovery Learning'];
+
+            if (Array.isArray(row.master_json.materi_interaktif) && row.master_json.materi_interaktif.length) {
+              appState.lesson.materi_interaktif = row.master_json.materi_interaktif;
+            }
+            if (row.master_json.games && Array.isArray(row.master_json.games.matching) && row.master_json.games.matching.length) {
+              appState.lesson.games.matching = row.master_json.games.matching;
+            }
+            if (row.master_json.tugas_dan_rubrik && row.master_json.tugas_dan_rubrik.instruksi_tugas) {
+              appState.lesson.tugas_dan_rubrik.instruksi_tugas = row.master_json.tugas_dan_rubrik.instruksi_tugas;
+            }
+          }
+
+          // 3. Ambil Sumber Belajar Terkurasi (PDF & Web)
+          const { data: srcData } = await sb
+            .from('lesson_sources')
+            .select('id, source_type, title, source_url, cleaned_content')
+            .eq('lesson_id', row.id)
+            .order('created_at', { ascending: false });
+
+          if (Array.isArray(srcData) && srcData.length > 0) {
+            appState.sources = srcData.map(s => ({
+              id: s.id,
+              dbId: s.id,
+              type: s.source_type,
+              title: s.title,
+              url: s.source_url || '',
+              content: s.cleaned_content
+            }));
+          }
+
+          // Peta balik UUID -> username
+          const idToUsername = {};
+          Object.keys(cloudState.profileMap).forEach(un => {
+            idToUsername[cloudState.profileMap[un]] = un;
+          });
+
+          // 4. Tarik Progres Siswa (terisolasi otomatis oleh RLS)
+          const { data: progData } = await sb
+            .from('student_lesson_progress')
+            .select('*')
+            .eq('lesson_id', row.id);
+
+          if (Array.isArray(progData)) {
+            progData.forEach(pr => {
+              const un = idToUsername[pr.student_id];
+              if (!un || !appState.students[un]) return;
+              const st = appState.students[un];
+              st.xp = Number(pr.xp || 0);
+              st.streak = Number(pr.streak || 1);
+              if (Array.isArray(pr.weekly_xp) && pr.weekly_xp.length === 7) st.weeklyXp = pr.weekly_xp;
+              st.currentSlide = Number(pr.current_slide || 0);
+              if (pr.syntax_done && typeof pr.syntax_done === 'object') st.syntaxDone = pr.syntax_done;
+              if (pr.syntax_notes && typeof pr.syntax_notes === 'object') st.syntaxNotes = pr.syntax_notes;
+              if (Array.isArray(pr.matching_solved_ids)) st.matchingSolvedIds = pr.matching_solved_ids;
+              st.matchingScore = Number(pr.matching_score || 0);
+              st.quizTier = Number(pr.quiz_tier || 1);
+              if (pr.quiz_answered && typeof pr.quiz_answered === 'object') st.quizAnswered = pr.quiz_answered;
+              st.quizScore = Number(pr.quiz_score || 0);
+              if (Array.isArray(pr.reflection_answers) && pr.reflection_answers.length >= 2) {
+                st.reflectionAnswers = pr.reflection_answers;
+              }
+              st.quranReflection = pr.quran_reflection || '';
+            });
+          }
+
+          // 5. Tarik Jurnal Lab Digital
+          const { data: labData } = await sb
+            .from('student_lab_logs')
+            .select('student_id, observation_text')
+            .eq('lesson_id', row.id)
+            .order('created_at', { ascending: false })
+            .limit(100);
+
+          if (Array.isArray(labData) && labData.length > 0) {
+            const grouped = {};
+            labData.forEach(l => {
+              const un = idToUsername[l.student_id];
+              if (!un) return;
+              if (!grouped[un]) grouped[un] = [];
+              if (grouped[un].length < 8) grouped[un].push(l.observation_text);
+            });
+            Object.keys(grouped).forEach(un => {
+              if (appState.students[un]) appState.students[un].labLogs = grouped[un];
+            });
+          }
+
+          // 6. Tarik Tugas & Nilai Siswa
+          const { data: subData } = await sb
+            .from('student_submissions')
+            .select('*')
+            .eq('lesson_id', row.id);
+
+          if (Array.isArray(subData)) {
+            subData.forEach(sbRow => {
+              const un = idToUsername[sbRow.student_id];
+              if (!un || !appState.students[un]) return;
+              const sub = appState.students[un].submission;
+              sub.answerType = sbRow.answer_type || 'teks';
+              sub.answerText = sbRow.answer_text || '';
+              sub.aiOcrTranscript = sbRow.ai_ocr_transcript || '';
+              sub.aiFeedback = sbRow.ai_feedback_json || null;
+              sub.aiSuggestedScore = sbRow.ai_suggested_score !== null ? Number(sbRow.ai_suggested_score) : null;
+              sub.teacherFinalScore = sbRow.teacher_final_score !== null ? Number(sbRow.teacher_final_score) : null;
+              sub.status = sbRow.status || 'belum';
+              sub.aiAttempts = Number(sbRow.ai_attempt_count || 0);
+              sub.updatedAt = sbRow.updated_at ? new Date(sbRow.updated_at).toLocaleString('id-ID') : null;
+            });
+          }
+
+          // 7. Tarik Misi Kolaborasi Orang Tua
+          const { data: misData } = await sb
+            .from('parent_missions')
+            .select('*')
+            .eq('lesson_id', row.id);
+
+          if (Array.isArray(misData)) {
+            misData.forEach(m => {
+              const un = idToUsername[m.student_id];
+              if (!un || !appState.students[un]) return;
+              appState.students[un].parentMission = {
+                aiSummary: m.ai_summary || appState.students[un].parentMission.aiSummary,
+                missionText: m.mission_text || appState.students[un].parentMission.missionText,
+                isDone: !!m.is_done,
+                parentNote: m.parent_note || '',
+                completedAt: m.completed_at ? new Date(m.completed_at).toLocaleString('id-ID') : null
+              };
+            });
+          }
+        }
+
+        cloudState.status = 'connected';
+        cloudState.lastSyncAt = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+        cloudState.statusMessage = `Tersinkron (${cloudState.lastSyncAt})`;
+        saveAppState();
+        logApiCall('Supabase Cloud Sync', 'LIVE', Math.round(performance.now() - t0), 0, `${Object.keys(cloudState.profileMap).length} profil`);
+        if (!silent) showToast('Data berhasil disinkronkan dari Supabase Cloud!', 'success');
+        renderApp();
+        return true;
+      } catch (err) {
+        cloudState.status = 'offline';
+        cloudState.statusMessage = 'Fallback Lokal';
+        logApiCall('Supabase Cloud Sync', 'FALLBACK', Math.round(performance.now() - t0), 0, err && err.message ? err.message.slice(0, 40) : 'Error');
+        if (!silent) showToast('Gagal menarik data Supabase; menggunakan cache lokal.', 'warning');
+        renderApp();
+        return false;
+      }
+    }
+
+    async function pushProgressToSupabase(student) {
+      if (cloudState.status !== 'connected' || !cloudState.client || !cloudState.lessonId) return;
+      const studentId = cloudState.profileMap[student.username];
+      if (!studentId) return;
+      try {
+        await cloudState.client.from('student_lesson_progress').upsert({
+          lesson_id: cloudState.lessonId,
+          student_id: studentId,
+          xp: Math.max(0, Number(student.xp || 0)),
+          streak: Math.max(0, Number(student.streak || 1)),
+          weekly_xp: Array.isArray(student.weeklyXp) && student.weeklyXp.length === 7 ? student.weeklyXp : [20, 35, 30, 45, 35, 55, 50],
+          current_slide: Math.max(0, Number(student.currentSlide || 0)),
+          syntax_done: student.syntaxDone || {},
+          syntax_notes: student.syntaxNotes || {},
+          matching_solved_ids: student.matchingSolvedIds || [],
+          matching_score: Math.max(0, Math.min(100, Number(student.matchingScore || 0))),
+          quiz_tier: Math.max(1, Math.min(3, Number(student.quizTier || 1))),
+          quiz_answered: student.quizAnswered || {},
+          quiz_score: Math.max(0, Math.min(100, Number(student.quizScore || 0))),
+          reflection_answers: student.reflectionAnswers || ['', ''],
+          quran_reflection: student.quranReflection || ''
+        }, { onConflict: 'lesson_id,student_id' });
+      } catch (e) {}
+    }
+
+    async function pushLabLogToSupabase(student, labMode, parametersObj, observationText) {
+      if (cloudState.status !== 'connected' || !cloudState.client || !cloudState.lessonId) return;
+      const studentId = cloudState.profileMap[student.username];
+      if (!studentId) return;
+      try {
+        await cloudState.client.from('student_lab_logs').insert({
+          lesson_id: cloudState.lessonId,
+          student_id: studentId,
+          lab_mode: labMode,
+          parameters_json: parametersObj || {},
+          observation_text: observationText
+        });
+      } catch (e) {}
+    }
+
+    async function pushSubmissionToSupabase(student, isTeacherApproval = false) {
+      if (cloudState.status !== 'connected' || !cloudState.client || !cloudState.lessonId) return;
+      const studentId = cloudState.profileMap[student.username];
+      if (!studentId) return;
+      const sub = student.submission;
+      let imagePath = null;
+
+      try {
+        // Jika siswa mengunggah foto tulisan tangan, simpan ke Storage bucket 'student-submissions'
+        if (!isTeacherApproval && sub.answerType === 'foto' && sub.answerImageDataUrl && sub.answerImageDataUrl.startsWith('data:image/')) {
+          const blob = await (await fetch(sub.answerImageDataUrl)).blob();
+          const path = `${studentId}/${cloudState.lessonId}.jpg`;
+          const upRes = await cloudState.client.storage.from('student-submissions').upload(path, blob, {
+            contentType: 'image/jpeg',
+            upsert: true
+          });
+          if (!upRes.error) imagePath = path;
+        }
+
+        const payload = {
+          lesson_id: cloudState.lessonId,
+          student_id: studentId,
+          answer_type: sub.answerType || 'teks',
+          answer_text: sub.answerText || null,
+          ai_ocr_transcript: sub.aiOcrTranscript || null,
+          ai_feedback_json: sub.aiFeedback || null,
+          ai_suggested_score: sub.aiSuggestedScore !== null ? Number(sub.aiSuggestedScore) : null,
+          status: sub.status || 'belum',
+          ai_attempt_count: Math.max(0, Math.min(2, Number(sub.aiAttempts || 0)))
+        };
+
+        if (imagePath) payload.answer_image_path = imagePath;
+        if (isTeacherApproval) {
+          payload.teacher_final_score = sub.teacherFinalScore !== null ? Number(sub.teacherFinalScore) : null;
+          payload.graded_by = cloudState.profileMap[uiState.currentUser.username] || null;
+          payload.approved_at = new Date().toISOString();
+        }
+
+        await cloudState.client.from('student_submissions').upsert(payload, { onConflict: 'lesson_id,student_id' });
+      } catch (e) {}
+    }
+
+    async function pushChatMessageToSupabase(student, senderRole, messageText) {
+      if (cloudState.status !== 'connected' || !cloudState.client || !cloudState.lessonId) return;
+      const studentId = cloudState.profileMap[student.username];
+      if (!studentId) return;
+      try {
+        await cloudState.client.from('socratic_chat_messages').insert({
+          lesson_id: cloudState.lessonId,
+          student_id: studentId,
+          sender_role: senderRole,
+          message_text: messageText
+        });
+      } catch (e) {}
+    }
+
+    async function pushLessonToSupabase() {
+      if (cloudState.status !== 'connected' || !cloudState.client || !cloudState.lessonId) return;
+      const l = appState.lesson;
+      try {
+        await cloudState.client.from('lessons').update({
+          fase: l.meta.fase,
+          grade_level: l.meta.kelas,
+          mapel: l.meta.mapel,
+          topic: l.meta.topik,
+          model_pembelajaran: l.meta.model,
+          lab_template: l.meta.labTemplate || 'cahaya_optik',
+          visual_url: l.visualUrl && l.visualUrl !== 'svg_fallback' ? l.visualUrl : null,
+          visual_caption: l.visualCaption || null,
+          quran_refs: l.quranRefs || ['78:13', '24:35'],
+          master_json: l,
+          is_published: true
+        }).eq('id', cloudState.lessonId);
+      } catch (e) {}
+    }
+
+    async function pushSourceToSupabase(sourceObj) {
+      if (cloudState.status !== 'connected' || !cloudState.client || !cloudState.lessonId) return;
+      try {
+        const { data } = await cloudState.client.from('lesson_sources').insert({
+          lesson_id: cloudState.lessonId,
+          source_type: sourceObj.type === 'url_web' ? 'url_web' : 'teks',
+          title: sourceObj.title,
+          source_url: sourceObj.url || null,
+          cleaned_content: sourceObj.content,
+          created_by: cloudState.profileMap[uiState.currentUser.username] || null
+        }).select('id').single();
+        if (data && data.id) {
+          sourceObj.dbId = data.id;
+          sourceObj.id = data.id;
+          saveAppState();
+        }
+      } catch (e) {}
+    }
+
+    async function deleteSourceFromSupabase(sourceId) {
+      if (cloudState.status !== 'connected' || !cloudState.client) return;
+      // Hanya hapus jika berformat UUID valid
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(sourceId || ''))) return;
+      try {
+        await cloudState.client.from('lesson_sources').delete().eq('id', sourceId);
+      } catch (e) {}
+    }
+
+    async function pushParentMissionToSupabase(student) {
+      if (cloudState.status !== 'connected' || !cloudState.client || !cloudState.lessonId) return;
+      const studentId = cloudState.profileMap[student.username];
+      if (!studentId) return;
+      const pm = student.parentMission;
+      try {
+        await cloudState.client.from('parent_missions').upsert({
+          lesson_id: cloudState.lessonId,
+          student_id: studentId,
+          parent_id: uiState.currentUser && uiState.currentUser.role === 'orangtua'
+            ? (cloudState.profileMap[uiState.currentUser.username] || null)
+            : null,
+          ai_summary: pm.aiSummary,
+          mission_text: pm.missionText,
+          is_done: !!pm.isDone,
+          parent_note: pm.parentNote || '',
+          completed_at: pm.isDone ? new Date().toISOString() : null
+        }, { onConflict: 'lesson_id,student_id' });
+      } catch (e) {}
+    }
+
+    async function pushSchoolReportToSupabase(advice, stats) {
+      if (cloudState.status !== 'connected' || !cloudState.client || !cloudState.classId) return;
+      try {
+        await cloudState.client.from('school_ai_reports').insert({
+          class_id: cloudState.classId,
+          lesson_id: cloudState.lessonId,
+          generated_by: cloudState.profileMap[uiState.currentUser.username] || null,
+          metrics_snapshot: {
+            total: stats.total,
+            avgXp: stats.avgXp,
+            avgQuiz: stats.avgQuiz,
+            parentDone: stats.parentDone,
+            approved: stats.approved
+          },
+          executive_advice: advice
+        });
+      } catch (e) {}
+    }
+
+    // =========================================================================
     // 6. UTILITAS AMAN, TOAST, HELPER GEMINI API + EXPONENTIAL BACKOFF
     // =========================================================================
     function escapeHtml(str) {
@@ -794,6 +1302,14 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+    }
+
+    // Pastikan tanda waqaf Al-Qur'an (ۖ ۗ ۘ ۙ ۚ ۛ ۜ) tidak menempel dengan kata berikutnya
+    function formatArabicAyah(str) {
+      return String(str || '')
+        .replace(/([\u06D6-\u06DC])(?=\S)/g, '$1 ')
+        .replace(/\s+/g, ' ')
+        .trim();
     }
 
     function showToast(message, type = 'info') {
@@ -847,59 +1363,17 @@
       });
       if (appState.apiLogs.length > 14) appState.apiLogs.pop();
       saveAppState();
-    }
 
-    async function fetchWithBackoff(url, options, maxRetries = 3) {
-      let attempt = 0;
-      let delay = 1000;
-      const t0 = performance.now();
-      while (attempt <= maxRetries) {
-        try {
-          const res = await fetch(url, options);
-          if (res.ok) {
-            return { ok: true, res, latencyMs: Math.round(performance.now() - t0), retries: attempt };
-          }
-          if ((res.status === 429 || res.status >= 500) && attempt < maxRetries) {
-            await new Promise(r => setTimeout(r, delay));
-            delay *= 2;
-            attempt++;
-            continue;
-          }
-          return { ok: false, res, latencyMs: Math.round(performance.now() - t0), retries: attempt };
-        } catch (err) {
-          if (attempt < maxRetries) {
-            await new Promise(r => setTimeout(r, delay));
-            delay *= 2;
-            attempt++;
-            continue;
-          }
-          return { ok: false, error: err, latencyMs: Math.round(performance.now() - t0), retries: attempt };
-        }
-      }
-      return { ok: false, latencyMs: Math.round(performance.now() - t0), retries: attempt };
-    }
-
-    async function callGeminiAPI(model, payload, label = 'Gemini API') {
-      const apiKey = getGeminiApiKey(); // Kosong ("") diizinkan agar runtime menyuntik otomatis
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-      const result = await fetchWithBackoff(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      }, 2);
-
-      if (!result.ok || !result.res) {
-        logApiCall(label, 'FALLBACK', result.latencyMs, result.retries, 'Mode lokal aktif');
-        return null;
-      }
-
-      try {
-        const data = await result.res.json();
-        logApiCall(label, 'LIVE', result.latencyMs, result.retries, model);
-        return data;
-      } catch (e) {
-        logApiCall(label, 'FALLBACK', result.latencyMs, result.retries, 'JSON parse fallback');
-        return null;
+      // Catat telemetri non-blocking ke Supabase jika sudah terhubung (hindari rekursi)
+      if (cloudState.status === 'connected' && cloudState.client && !String(endpoint).startsWith('Supabase')) {
+        cloudState.client.from('api_telemetry_logs').insert({
+          profile_id: uiState.currentUser ? (cloudState.profileMap[uiState.currentUser.username] || null) : null,
+          endpoint_label: endpoint,
+          status: status === 'LIVE' ? 'LIVE' : 'FALLBACK',
+          latency_ms: Math.max(0, Number(latencyMs || 0)),
+          retries: Math.max(0, Number(retries || 0)),
+          note: String(note || '')
+        }).then(() => {}).catch(() => {});
       }
     }
 
@@ -1113,12 +1587,19 @@
       uiState.labMode = appState.lesson.meta.labTemplate || 'cahaya_optik';
       renderApp();
       showToast(`Selamat datang, ${acc.fullName}!`, 'success');
+      // Sinkronkan akun & data ekosistem dari Supabase Cloud secara otomatis
+      syncFromSupabase(true);
     }
 
     function handleLogout() {
       stopLabAnimation();
       if (currentTtsAudio) { currentTtsAudio.pause(); currentTtsAudio = null; }
       if (currentQuranAudio) { currentQuranAudio.pause(); currentQuranAudio = null; }
+      if (cloudState.client) {
+        cloudState.client.auth.signOut().catch(() => {});
+      }
+      cloudState.status = 'idle';
+      cloudState.statusMessage = 'Siap terhubung ke Supabase';
       uiState.playingAudioKey = null;
       uiState.currentUser = null;
       uiState.loginError = '';
@@ -1227,6 +1708,7 @@
       s.syntaxDone[idx] = true;
       if (!wasDone) addXp(s, 20);
       saveAppState();
+      pushProgressToSupabase(s);
       showToast(`Tahap ${idx + 1} selesai! ${wasDone ? '' : '+20 XP'}`, 'success');
       renderApp();
     }
@@ -1255,6 +1737,17 @@
       }
       uiState.selectedMatchLeft = null;
       saveAppState();
+      pushProgressToSupabase(s);
+      renderApp();
+    }
+
+    function resetMatchingGame() {
+      const s = getActiveStudentRecord();
+      s.matchingSolvedIds = [];
+      s.matchingScore = 0;
+      uiState.selectedMatchLeft = null;
+      saveAppState();
+      pushProgressToSupabase(s);
       renderApp();
     }
 
@@ -1303,6 +1796,7 @@
         showToast('Belum tepat — baca petunjuk di bawah soal lalu coba lagi!', 'warning');
       }
       saveAppState();
+      pushProgressToSupabase(s);
       renderApp();
     }
 
@@ -1468,6 +1962,8 @@ Kembalikan HANYA JSON valid dengan format:
 
       uiState.isGrading = false;
       saveAppState();
+      pushSubmissionToSupabase(s, false);
+      pushProgressToSupabase(s);
       showToast('Umpan balik rubrik AI selesai! (+30 XP)', 'success');
       renderApp();
     }
@@ -1479,6 +1975,7 @@ Kembalikan HANYA JSON valid dengan format:
       s.reflectionAnswers = [r0.trim(), r1.trim()];
       addXp(s, 15);
       saveAppState();
+      pushProgressToSupabase(s);
       showToast('Refleksi belajarmu tersimpan & terkirim ke laporan Orang Tua! (+15 XP)', 'success');
       renderApp();
     }
@@ -1493,6 +1990,7 @@ Kembalikan HANYA JSON valid dengan format:
       s.quranReflection = val;
       addXp(s, 15);
       saveAppState();
+      pushProgressToSupabase(s);
       showToast('Refleksi Hikmah Al-Qur\'an tersimpan! (+15 XP)', 'success');
       renderApp();
     }
@@ -1505,6 +2003,7 @@ Kembalikan HANYA JSON valid dengan format:
 
       const s = getActiveStudentRecord();
       s.chatHistory.push({ role: 'user', text: q });
+      pushChatMessageToSupabase(s, 'user', q);
       inp.value = '';
       uiState.isChatLoading = true;
       saveAppState();
@@ -1560,6 +2059,7 @@ ${sourceCorpus}`;
       }
 
       s.chatHistory.push({ role: 'ai', text: aiReply });
+      pushChatMessageToSupabase(s, 'ai', aiReply);
       uiState.isChatLoading = false;
       saveAppState();
       renderApp();
@@ -1672,6 +2172,14 @@ ${sourceCorpus}`;
       s.labLogs.unshift(text);
       if (s.labLogs.length > 8) s.labLogs.pop();
       addXp(s, 15);
+      pushLabLogToSupabase(s, uiState.labMode, {
+        opticMode: uiState.labOpticMode,
+        rayAngle: Number(uiState.labRayAngle),
+        sunHour: Number(uiState.labSunHour),
+        objectType: uiState.labObjectType,
+        reflectMode: uiState.labReflectMode
+      }, text);
+      pushProgressToSupabase(s);
       showToast('Pengamatan dicatat ke Jurnal Lab! (+15 XP)', 'success');
       renderApp();
       setTimeout(initLabCanvas, 30);
@@ -2188,6 +2696,7 @@ Kembalikan HANYA JSON valid dengan struktur:
 
       uiState.isGeneratingLesson = false;
       saveAppState();
+      pushLessonToSupabase();
       showToast(`Paket ajar "${topik}" (${model}) dipublikasikan ke seluruh siswa!`, 'success');
       renderApp();
     }
@@ -2226,6 +2735,7 @@ Kembalikan HANYA JSON valid dengan struktur:
 
       uiState.isGeneratingVisual = false;
       saveAppState();
+      pushLessonToSupabase();
       renderApp();
     }
 
@@ -2285,14 +2795,16 @@ Kembalikan HANYA JSON valid dengan struktur:
         showToast('Lengkapi judul dan isi materi bersih sebelum menyimpan!', 'warning');
         return;
       }
-      appState.sources.unshift({
+      const newSrc = {
         id: 'src-' + Date.now(),
         type: url.startsWith('http') ? 'url_web' : 'teks',
         title,
         url: url.startsWith('http') ? url : '',
         content
-      });
+      };
+      appState.sources.unshift(newSrc);
       saveAppState();
+      pushSourceToSupabase(newSrc);
       showToast('Sumber belajar tersimpan & langsung aktif untuk RAG Kak Cerdas!', 'success');
       renderApp();
     }
@@ -2304,6 +2816,7 @@ Kembalikan HANYA JSON valid dengan struktur:
       }
       appState.sources = appState.sources.filter(s => s.id !== id);
       saveAppState();
+      deleteSourceFromSupabase(id);
       showToast('Sumber belajar dihapus.', 'info');
       renderApp();
     }
@@ -2316,6 +2829,7 @@ Kembalikan HANYA JSON valid dengan struktur:
       st.submission.teacherFinalScore = Math.max(0, Math.min(100, isNaN(val) ? 85 : val));
       st.submission.status = 'disetujui_guru';
       saveAppState();
+      pushSubmissionToSupabase(st, true);
       showToast(`Nilai final ${st.fullName} (${st.submission.teacherFinalScore}) disetujui!`, 'success');
       renderApp();
     }
@@ -2349,6 +2863,7 @@ Kembalikan JSON: {"aiSummary":"...","missionText":"..."}`;
 
       uiState.isParentAiLoading = false;
       saveAppState();
+      pushParentMissionToSupabase(st);
       showToast('Ringkasan & Misi Kolaborasi diperbarui!', 'success');
       renderApp();
     }
@@ -2360,6 +2875,7 @@ Kembalikan JSON: {"aiSummary":"...","missionText":"..."}`;
       st.parentMission.isDone = !st.parentMission.isDone;
       st.parentMission.completedAt = st.parentMission.isDone ? new Date().toLocaleString('id-ID') : null;
       saveAppState();
+      pushParentMissionToSupabase(st);
       showToast(st.parentMission.isDone ? 'Misi kolaborasi ditandai selesai & tercatat di laporan Sekolah!' : 'Status misi dibuka kembali.', 'success');
       renderApp();
     }
@@ -2392,6 +2908,7 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
 
       uiState.isSchoolAiLoading = false;
       saveAppState();
+      pushSchoolReportToSupabase(appState.schoolAiAdvice, stats);
       showToast('Analisis eksekutif sekolah siap dibaca!', 'success');
       renderApp();
     }
@@ -2504,6 +3021,27 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
 
       const tests = [];
 
+      // Test 0: Supabase REST API Endpoint
+      const tSb = performance.now();
+      try {
+        const rSb = await fetch(SUPABASE_REST_URL, {
+          headers: { apikey: SUPABASE_PUBLISHABLE_KEY }
+        });
+        tests.push({
+          name: 'Supabase REST API (bcfhwtxptkrcjvnivvxn)',
+          ok: rSb.ok,
+          ms: Math.round(performance.now() - tSb),
+          detail: rSb.ok ? `HTTP ${rSb.status} Connected` : `HTTP ${rSb.status}`
+        });
+      } catch (e) {
+        tests.push({
+          name: 'Supabase REST API (bcfhwtxptkrcjvnivvxn)',
+          ok: false,
+          ms: Math.round(performance.now() - tSb),
+          detail: 'Gagal menjangkau server Supabase'
+        });
+      }
+
       // Test 1: eQuran.id v2
       const t0 = performance.now();
       try {
@@ -2546,8 +3084,24 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
       let bodyHtml = '';
 
       if (uiState.apiGuideTab === 'peta') {
+        const maskedSbKey = SUPABASE_PUBLISHABLE_KEY.slice(0, 18) + '...' + SUPABASE_PUBLISHABLE_KEY.slice(-6);
         bodyHtml = `
           <div class="space-y-4">
+            <div class="p-4 rounded-2xl border ${cloudState.status === 'connected' ? 'bg-emerald-50/70 border-emerald-200' : 'bg-sky-50/70 border-sky-200'} space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <p class="text-xs font-extrabold text-slate-900">🗄️ Koneksi Supabase Cloud Tertanam</p>
+                <span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${cloudState.status === 'connected' ? 'bg-emerald-100 text-emerald-800' : cloudState.status === 'auth_pending' ? 'bg-amber-100 text-amber-800' : 'bg-slate-200 text-slate-700'}">
+                  ${escapeHtml(cloudState.statusMessage)}
+                </span>
+              </div>
+              <p class="text-[11px] font-mono text-slate-700 break-all">REST: ${escapeHtml(SUPABASE_REST_URL)}</p>
+              <p class="text-[11px] font-mono text-slate-600">Key: ${escapeHtml(maskedSbKey)}</p>
+              <div class="flex flex-wrap gap-2 pt-1">
+                <button onclick="syncFromSupabase(false)" class="px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-extrabold">↻ Sinkronkan Sekarang</button>
+              </div>
+              <p class="text-[11px] text-slate-600">Tip: Di Dashboard Supabase → <strong>Authentication → Providers → Email</strong>, matikan opsi <em>Confirm email</em> agar 32 akun siswa + guru/ortu/ks langsung aktif saat login pertama kali.</p>
+            </div>
+
             <div class="p-4 rounded-2xl bg-indigo-50/70 border border-indigo-100 space-y-2">
               <p class="text-xs font-extrabold text-indigo-900">🔑 Konfigurasi Gemini API Key (Opsional untuk Self-Host)</p>
               <p class="text-[11px] text-slate-600">Biarkan kosong saat berjalan di lingkungan runtime otomatis, atau tempel API Key Google AI Studio milik sekolah untuk pengujian mandiri.</p>
@@ -2714,6 +3268,13 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
 
     function renderHeader() {
       const u = uiState.currentUser;
+      const cloudBadge = cloudState.status === 'connected'
+        ? { cls: 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100', dot: 'bg-emerald-500', label: 'Cloud' }
+        : cloudState.status === 'syncing'
+          ? { cls: 'bg-sky-50 text-sky-700', dot: 'bg-sky-500 animate-pulse', label: 'Sync...' }
+          : cloudState.status === 'auth_pending'
+            ? { cls: 'bg-amber-50 text-amber-800 hover:bg-amber-100', dot: 'bg-amber-500', label: 'Auth' }
+            : { cls: 'bg-slate-100 text-slate-600 hover:bg-slate-200', dot: 'bg-slate-400', label: 'Lokal' };
       return `
         <header class="sticky top-0 z-30 glass-header border-b border-slate-200/80 no-print">
           <div class="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-2">
@@ -2731,6 +3292,10 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
             </div>
 
             <div class="flex items-center gap-2 shrink-0">
+              <button onclick="syncFromSupabase(false)" title="${escapeHtml(cloudState.statusMessage)}" class="min-h-[38px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 transition ${cloudBadge.cls}">
+                <span class="w-2 h-2 rounded-full ${cloudBadge.dot}"></span>
+                <span class="hidden sm:inline">${cloudBadge.label}</span>
+              </button>
               <button onclick="openApiGuide()" class="min-h-[38px] px-3 py-1.5 rounded-xl bg-indigo-50 text-[#6344F5] text-xs font-extrabold flex items-center gap-1.5 hover:bg-indigo-100">
                 <i data-lucide="cpu" class="w-3.5 h-3.5"></i>
                 <span class="hidden sm:inline">Panduan API</span>
@@ -3214,7 +3779,7 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
                   const isPlaying = uiState.playingAudioKey === refKey;
                   if (!item) return `<div class="p-4 rounded-2xl bg-slate-50 text-xs text-slate-500">Memuat ayat ${refKey}...</div>`;
                   return `
-                    <div class="p-5 rounded-3xl border border-emerald-200/80 bg-gradient-to-br from-emerald-50/50 to-white space-y-3">
+                    <div class="p-5 sm:p-6 rounded-3xl border border-emerald-200/80 bg-gradient-to-br from-emerald-50/50 to-white space-y-4">
                       <div class="flex flex-wrap items-center justify-between gap-2">
                         <span class="px-3 py-1 rounded-full bg-emerald-600 text-white text-xs font-extrabold">QS. ${escapeHtml(item.surahName)} : ${item.ayahNo}</span>
                         <div class="flex items-center gap-2">
@@ -3226,10 +3791,12 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
                           </button>
                         </div>
                       </div>
-                      <p class="font-arab text-2xl sm:text-3xl leading-[2.2] text-right text-slate-900 py-2">${escapeHtml(item.arab)}</p>
-                      <p class="text-xs italic font-semibold text-emerald-800">${escapeHtml(item.latin)}</p>
+                      <div class="px-4 sm:px-6 py-4 sm:py-5 rounded-2xl bg-white/85 border border-emerald-100/90">
+                        <p lang="ar" dir="rtl" class="font-arab text-[26px] sm:text-[32px] text-right text-slate-900">${escapeHtml(formatArabicAyah(item.arab))}</p>
+                      </div>
+                      <p class="text-xs sm:text-[13px] italic font-semibold text-emerald-800 leading-relaxed pt-1">${escapeHtml(item.latin)}</p>
                       <p class="text-xs sm:text-sm text-slate-700 leading-relaxed">"${escapeHtml(item.terjemah)}"</p>
-                      <div class="p-3.5 rounded-2xl bg-white border border-emerald-100 text-xs text-slate-700">
+                      <div class="p-3.5 rounded-2xl bg-white border border-emerald-100 text-xs text-slate-700 leading-relaxed">
                         <strong class="text-emerald-800">✨ Dimensi & Literasi Islami:</strong> ${escapeHtml(item.keterkaitan)}
                       </div>
                     </div>
@@ -3682,8 +4249,12 @@ Total Siswa: ${stats.total}, Rata-rata XP: ${stats.avgXp}, Rata-rata Quiz: ${sta
 
     // Inisialisasi aman setelah DOM siap
     if (document.readyState === 'loading') {
-      window.addEventListener('DOMContentLoaded', renderApp);
+      window.addEventListener('DOMContentLoaded', () => {
+        initSupabaseClient();
+        renderApp();
+      });
     } else {
+      initSupabaseClient();
       renderApp();
     }
   </script>
